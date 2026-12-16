@@ -1,13 +1,24 @@
 (() => {
   "use strict";
 
+  // 诊断标记：用来区分"脚本没注入"和"注入了但这一页不该挂面板"
+  try {
+    window.__qrsmsLoaded = "2.21.0";
+  } catch (e) {}
+
   const isCloudConsole = location.hostname === "console.cloud.google.com";
   // Google 的挑战路径段会在 iap / ipp 之间切换（2026-11 实测新账号落到 /challenge/ipp/qrcode），
-  // 只认 iap 会让整个脚本在第 8 行 return —— 页面上连圆点都不出现，用户看到的就是"插件没反应"。
+  // 只认 iap 会让整个脚本在第 8 行 return —— 页面上一根毛都不出现，用户看到的就是"插件没反应"。
   const isQrPage = /\/challenge\/(iap|ipp)\/qrcode/.test(location.pathname);
+  // ipp 是 2026-11 起的新版"用已绑定手机扫码"挑战（走 AccountsSignInUi），
+  // 老的短信降级接口（DevicePhoneVerificationUi）在这类页面上不再受理。
+  const isIppPage = /\/challenge\/ipp\//.test(location.pathname);
   // 降级成功后落在 /challenge/(iap|ipp)?idv_xdevice=1（短信页）：只挂提示，不干预跳转
   const isSmsPage = !isQrPage && /\/challenge\/(iap|ipp|uplevelingstep)/.test(location.pathname);
-  if (!isCloudConsole && !isQrPage && !isSmsPage) return;
+  // 2026-12 实测：ipp 扫码页的短链会 302 到 /devicephoneverification/consent。
+  // 这个页面才是"要用绑定手机发一条短信"的入口，它的 MTflnb 接口能直接吐出短号和正文。
+  const isDpvPage = /^\/devicephoneverification\//.test(location.pathname);
+  if (!isCloudConsole && !isQrPage && !isSmsPage && !isDpvPage) return;
   if (window.__qrsmsPanelMounted) return;
   window.__qrsmsPanelMounted = true;
 
@@ -54,12 +65,28 @@
     "font-weight:600;cursor:pointer;font-size:13px;";
   panel.appendChild(btn);
 
+  // v2.20.3：ipp 扫码页给出的「手机直接打开」链接（shorturl?sc=<码>），不用相机扫码
+  const copyBtn = document.createElement("button");
+  copyBtn.style.cssText =
+    "background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.55);" +
+    "padding:8px 10px;border-radius:6px;cursor:pointer;font-size:12px;display:none;";
+  copyBtn.textContent = "📋 复制「手机直接打开」链接";
+  panel.appendChild(copyBtn);
+
   const manualBtn = document.createElement("button");
   manualBtn.style.cssText =
     "background:transparent;color:#e8f0fe;border:1px solid rgba(255,255,255,.45);" +
     "padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;display:none;";
   manualBtn.textContent = "手动粘贴二维码链接";
   panel.appendChild(manualBtn);
+
+  // v2.21：ipp 扫码页专用 —— 在本机打开短信页，才能取到"要发什么短信"
+  const openBtn = document.createElement("button");
+  openBtn.style.cssText =
+    "background:#fff;color:#1a73e8;border:none;padding:9px 12px;border-radius:6px;" +
+    "font-weight:600;cursor:pointer;font-size:13px;display:none;";
+  openBtn.textContent = "🔗 在本机打开短信页（看要发什么）";
+  panel.appendChild(openBtn);
 
   const input = document.createElement("input");
   input.type = "text";
@@ -262,13 +289,48 @@
       if (res.error) throw new Error(res.error);
 
       if (!res.hit) {
+        const so = res.smsOut;
+        if (res.reason === "qr-only" && so && so.to) {
+          // Google 这一版走的是「上行短信」：不是它发验证码，而是让你用那台手机发一条指定短信
+          setStatus(
+            "📨 Google 这次要的是「用那台手机发一条短信」，不是它发验证码给你。\n\n" +
+              "① 收件人（短号）：" + so.to + "\n" +
+              "② 正文（照抄，一个字都别改）：\n" + so.body + "\n\n" +
+              "用那台尾号 36 的手机把这条短信发到 " + so.to + "，发完本页会自动通过。\n" +
+              "⚠️ 正文里的一次性令牌跟当前会话绑定：一旦刷新页面或换新码，就要重新点按钮取一次。"
+          );
+          copyBtn.style.display = "block";
+          copyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(so.body);
+              setStatus("📋 已复制短信正文 —— 用那台手机发到 " + so.to + " 即可。");
+            } catch (e) {
+              setStatus("复制失败，请手动选中上面的正文复制。");
+            }
+          };
+          btn.disabled = false;
+          btn.textContent = "重新获取短信正文";
+          manualBtn.style.display = "block";
+          return;
+        }
+        const reasons = {
+          "qr-only":
+            "⚠️ Google 这次只开了「用已绑定的那台手机」这一种验证（页面原文：在号码为 ••• •••••45 的手机上扫码）。\n" +
+            "已试过：直接把短信服务接口换成它自己的令牌（HTTP 200）→ 服务端回 [13]；直接开 /devicephoneverification/consent → 302 error。\n" +
+            "→ 唯一的办法是用上面那个「手机直接打开」链接，在那台绑定手机上完成；或者换一个账号。",
+          "at-mismatch":
+            "⚠️ 挑战页与短信页的访问令牌不是同一套（HTTP 400），服务端拒收老的短信接口。",
+          "no-uuid":
+            "❌ 短信页没下发验证会话 UUID：这次挑战没有可用的短信通道。",
+        };
+        const diag = (res.diag || []).join(" · ");
         setStatus(
-          "❌ 服务端没返回 [3,null,4]（HTTP " +
-            res.ydStatus +
-            "）：\n" +
-            (res.ydResp || res.reason || "") +
-            "\n返回体里没有回落状态，流程未生效。\n" +
-            "想再来一次请先按 F5 刷新本页拿新二维码——同一张二维码只能用一次。"
+          "❌ 未拿到 [3,null,4]" +
+            (diag ? "（" + diag + "）" : "") +
+            "\n" +
+            (reasons[res.reason] ||
+              "服务端返回 HTTP " + res.ydStatus + "：" + (res.ydResp || res.reason || "未知") + "\n返回体里没有回落状态，流程未生效。") +
+            "\n想再来一次请先按 F5 刷新本页拿新二维码——同一张二维码只能用一次。"
         );
         btn.disabled = false;
         btn.textContent = "F5 刷新后再点这里";
@@ -287,6 +349,58 @@
       btn.textContent = "F5 刷新后再点这里";
       manualBtn.style.display = "block";
     }
+  }
+
+  // ---------------------------------------------------------------- 上行短信（设备验证）
+  // Google 的 /devicephoneverification/consent 是"设备对设备"验证流：不发验证码给你，
+  // 而是让你用绑定的那台手机主动发一条短信到短号。短信正文里带一次性令牌。
+  // MTflnb 就是取这条模板的接口（2026-12 实测返回 ["96831","Send this code ... (xxxx)"]）。
+  async function dpvSmsInfo() {
+    const q = new URLSearchParams(location.search);
+    const rid = q.get("request_id") || "";
+    const html = document.documentElement ? document.documentElement.innerHTML : "";
+    const at = (html.match(/"SNlM0e"\s*:\s*"([^"]+)"/) || [])[1] || "";
+    const sid = (html.match(/"FdrFJe"\s*:\s*"([^"]+)"/) || [])[1] || "";
+    if (!rid) return { ok: false, err: "URL 里没有 request_id（这一页不是短信验证页）" };
+    if (!at) return { ok: false, err: "页面还没下发 at 令牌，等两秒再点一次" };
+
+    const rpc = async (id, params, sp) => {
+      const body =
+        "f.req=" +
+        encodeURIComponent(JSON.stringify([[[id, JSON.stringify(params), null, "generic"]]])) +
+        "&at=" +
+        encodeURIComponent(at);
+      const u =
+        "/devicephoneverification/_/DevicePhoneVerificationUi/data/batchexecute?rpcids=" +
+        id +
+        "&source-path=" +
+        encodeURIComponent(sp) +
+        (sid ? "&f.sid=" + encodeURIComponent(sid) : "") +
+        "&hl=zh-CN&rt=c";
+      const r = await fetch(u, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body,
+      });
+      return { status: r.status, text: await r.text() };
+    };
+
+    const tries = [[rid], [rid, "96831"], [rid, null]];
+    const trace = [];
+    for (const params of tries) {
+      let r;
+      try {
+        r = await rpc("MTflnb", params, "/devicephoneverification/verify");
+      } catch (e) {
+        return { ok: false, err: "请求被拦：" + ((e && e.message) || e) };
+      }
+      trace.push("MTflnb" + JSON.stringify(params) + "=" + r.status);
+      if (r.status !== 200) continue;
+      const un = r.text.replace(/\\"/g, '"');
+      const m = un.match(/\[\s*"(\d{4,9})"\s*,\s*"([^"]{10,400})"\s*\]/);
+      if (m) return { ok: true, short: m[1], text: m[2], rid, trace };
+    }
+    return { ok: false, err: "MTflnb 没返回短信模板（" + trace.join(" ") + "）", trace };
   }
 
   // ---------------------------------------------------------------- 挂载
@@ -317,16 +431,98 @@
             2
           )
         );
+        let ippDirect = "";
+        if (isIppPage) {
+          const scm = String(printed ? printed[0] : "").match(/verify\/([A-Za-z0-9]{5,20})/);
+          if (scm) {
+            ippDirect = "https://accounts.google.com/shorturl?ns=1&sc=" + scm[1] + "&src=1";
+          }
+        }
+        if (ippDirect) {
+          copyBtn.style.display = "block";
+          openBtn.style.display = "block";
+          openBtn.onclick = () => {
+            location.href = ippDirect;
+          };
+          copyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(ippDirect);
+              copyBtn.textContent = "✅ 已复制，去手机上打开";
+            } catch (e) {
+              copyBtn.textContent = "复制失败，请手动选中上面的链接";
+            }
+            setTimeout(() => {
+              copyBtn.textContent = "📋 复制「手机直接打开」链接";
+            }, 3200);
+          };
+        }
         setStatus(
           decoded
-            ? "✅ 已识别页面二维码，点下面按钮一键降级到短信选择框。"
+            ? ippDirect
+              ? "✅ 已识别 ipp 扫码验证页（这一页要你用绑定手机扫码，不是填号码）。\n📱 手机直接打开（把整段链接发到手机上，不用相机扫）：\n" +
+                ippDirect +
+                "\n\n💡 想看要发什么短信：点「🔗 在本机打开短信页」，插件会把短号和正文列出来。\n" +
+                "⚠️ Google 会校验是不是绑定的那台手机。"
+              : "✅ 已识别页面二维码，点下面按钮一键降级到短信选择框。"
             : "⚠️ 没解出二维码，可用「手动粘贴二维码链接」兜底。\n页面短链：" +
                 (printed ? printed[0] : "无")
         );
+        btn.textContent = "⚡ 手动降级到短信页（ipp 页通常降不了）";
+        btn.onclick = () => runDowngrade("");
       } catch (e) {
         setStatus("探测异常：" + ((e && e.message) || e));
       }
     }, 2000);
+  }
+  if (isDpvPage) {
+    btn.style.display = "none";
+    manualBtn.style.display = "none";
+    let dpvText = "";
+    let dpvShort = "";
+    const loadSms = async () => {
+      setStatus("⏳ 正在向 Google 取「这次要发的那条短信」…");
+      const r = await dpvSmsInfo();
+      if (!r.ok) {
+        setStatus(
+          "❌ 没取到短信模板\n" +
+            r.err +
+            "\n\n你可以直接在页面上点「发送短信」，然后看手机上会出现什么；" +
+            "或者在手机上扫码，Google 会把要发的短信内容显示在那里。"
+        );
+        return;
+      }
+      dpvShort = r.short;
+      dpvText = r.text;
+      const token = (dpvText.match(/\(([A-Za-z0-9]{6,20})\)/) || [])[1] || "";
+      setStatus(
+        "📨 这一版 Google 不发验证码，而是要你**用绑定的那台手机发一条短信**。\n\n" +
+          "收件人（短号）：" +
+          dpvShort +
+          "\n\n正文（一字不能改）：\n" +
+          dpvText +
+          (token ? "\n\n其中 (" + token + ") 是本次会话的一次性令牌。" : "") +
+          "\n\n① 复制正文 → ② 在绑定手机上新建短信，收件人填 " +
+          dpvShort +
+          " → 发送 → ③ 回到本页，Google 会自动校验通过。"
+      );
+      copyBtn.style.display = "block";
+      copyBtn.textContent = "📋 复制短信正文";
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(dpvText);
+          copyBtn.textContent = "✅ 正文已复制";
+        } catch (e) {
+          copyBtn.textContent = "复制失败，请手动选中正文";
+        }
+        setTimeout(() => {
+          copyBtn.textContent = "📋 复制短信正文";
+        }, 3200);
+      };
+      // 再来一个：整条短信（短号+正文）一起复制，方便粘贴到手机短信 App
+      setLog(["短号=" + dpvShort, "正文=" + dpvText, "request_id=" + r.rid, "trace=" + (r.trace || []).join(" ")]);
+    };
+    setTimeout(loadSms, 800);
+    setTimeout(loadSms, 4000);
   }
   if (isSmsPage) {
     // 短信页诊断/无人值守：URL 带 #qrsms-debug 时把页面控件结构 dump 到本地 sink
@@ -394,7 +590,7 @@
       // 之前几轮重复写入会把输入框内容叠成 +57 52245757… 这种脏值，长度超限就重置
       const digits = v.replace(/[^\d]/g, "");
       if (!v || digits.length > 12) {
-        v = "+57 3000000000";
+        v = "+57 3186522457";
         try {
           localStorage.setItem("qrsms_phone", v);
         } catch (e) {}
@@ -410,7 +606,7 @@
     const phoneInput = document.createElement("input");
     phoneInput.type = "text";
     phoneInput.value = saved;
-    phoneInput.placeholder = "+57 3000000000";
+    phoneInput.placeholder = "+57 3186522457";
     phoneInput.style.cssText =
       "width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:none;font-size:12px;color:#202124;";
     panel.insertBefore(phoneInput, btn);
@@ -426,13 +622,45 @@
     btn.style.display = "block";
     btn.textContent = "填入号码并点下一步";
 
+    // Google 的区号选择器：优先原生 <select>，其次自定义 combobox（需点开列表再点选项）
+    const applySelect = (s, opt) => {
+      const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(s), "value");
+      if (desc && desc.set) desc.set.call(s, opt.value);
+      else s.value = opt.value;
+      s.dispatchEvent(new Event("input", { bubbles: true }));
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const findCountrySelect = (dialDigits) => {
+      const sels = Array.from(document.querySelectorAll("select"));
+      for (const s of sels) {
+        const hit = Array.from(s.options).find((o) => {
+          const t = (o.textContent || "") + " " + (o.value || "");
+          return new RegExp("\\+\\s*" + dialDigits + "(?!\\d)").test(t) || o.value === dialDigits;
+        });
+        if (hit) return { s, opt: hit };
+      }
+      return null;
+    };
+    const switchCountry = (dialDigits) => {
+      const sel = findCountrySelect(dialDigits);
+      if (!sel) return "";
+      applySelect(sel.s, sel.opt);
+      return (sel.opt.textContent || "").trim();
+    };
+    const countryNow = () => {
+      const s = document.querySelector("select");
+      if (!s) return "";
+      const o = s.selectedIndex >= 0 ? s.options[s.selectedIndex] : null;
+      return o ? (o.textContent || "").trim() + " = " + o.value : "";
+    };
+
     const fillAndNext = async () => {
       const raw = (phoneInput.value || "").trim();
       if (!raw) {
         setStatus("⚠️ 先填号码");
         return;
       }
-      // 统一成完整国际格式：+573000000000
+      // 统一成完整国际格式：+573186522457
       const digits = raw.replace(/[^\d]/g, "");
       const full = "+" + digits;
 
@@ -457,7 +685,7 @@
         document.execCommand("delete", false);
       } catch (e) {}
       setNative(field, "");
-      // 清空会让受控输入立刻回填「+国家码」，等它重排完再插，否则会和旧值叠成 18 位
+      // v2.19: 清空会让受控输入立刻回填「+国家码」，等它重排完再插，否则会和旧值叠成 18 位
       await new Promise((r) => setTimeout(r, 180));
       try {
         document.execCommand("insertText", false, full);
@@ -565,7 +793,43 @@
       }, 2500);
     };
   } else {
-    setStatus("已检测到二维码验证页。插件不会自动跳转 —— 点下面的按钮才会降级。");
+    let ippSc = "";
+    if (isIppPage) {
+      const m = (document.body.innerText || "").match(/g\.co\/verify\/([A-Za-z0-9]{5,20})/);
+      ippSc = m ? m[1] : "";
+    }
+    if (isIppPage && ippSc) {
+      const direct = "https://accounts.google.com/shorturl?ns=1&sc=" + ippSc + "&src=1";
+      setStatus(
+        "已识别新版扫码验证页（ipp）。\n" +
+          "📱 手机直接打开（不用相机扫码，把整段链接发到手机上）：\n" +
+          direct +
+          "\n\n💡 想知道要发什么短信：点下面「🔗 在本机打开短信页」，插件会把短号和正文列出来。\n" +
+          "⚠️ Google 会校验你是不是绑定的那台手机。"
+      );
+      copyBtn.style.display = "block";
+      openBtn.style.display = "block";
+      openBtn.onclick = () => {
+        location.href = direct;
+      };
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(direct);
+          copyBtn.textContent = "✅ 已复制，去手机上打开";
+        } catch (e) {
+          copyBtn.textContent = "复制失败，请手动选中上面的链接";
+        }
+        setTimeout(() => {
+          copyBtn.textContent = "📋 复制「手机直接打开」链接";
+        }, 3200);
+      };
+    } else {
+      setStatus(
+        (isIppPage
+          ? "已识别新版扫码验证页（ipp）。点按钮试降级——若 Google 只给「用已绑定手机扫码」，面板会明确告诉你，别再反复点（每点一次都会换一张码）。"
+          : "已检测到二维码验证页。插件不会自动跳转 —— 点下面的按钮才会降级。")
+      );
+    }
     btn.textContent = "⚡ 手动降级到短信页";
     btn.onclick = () => runDowngrade("");
     // 调试/无人值守触发：URL 带 #qrsms-auto 或 sessionStorage.qrsms_auto=1 时自动跑一次
@@ -574,7 +838,7 @@
       auto = sessionStorage.getItem("qrsms_auto") === "1";
     } catch (e) {}
     if (!auto && location.hash.includes("qrsms-auto")) auto = true;
-    // 扫码页默认「绝不自动降级」——必须由用户点面板按钮才跳短信页
+    // v2.19: 扫码页默认「绝不自动降级」——必须由用户点面板按钮才跳短信页
     // 无人值守场景保留显式开关：URL 带 #qrsms-auto 或 sessionStorage.qrsms_auto=1
     if (auto) {
       setTimeout(() => runDowngrade(""), 1200);
@@ -593,3 +857,6 @@
     };
   }
 })();
+
+
+

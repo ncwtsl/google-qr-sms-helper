@@ -1,4 +1,4 @@
-# google-qr-sms-helper（ncw fork · v2.20.1）
+# google-qr-sms-helper（ncw fork · v2.21.0）
 
 > 把 Google 的「二维码跨设备验证」降级回「6 位短信验证码」的 Chrome / Edge 扩展（Manifest V3）。
 > 这是 [havenicec/google-qr-sms-helper](https://github.com/havenicec/google-qr-sms-helper) 的 fork，
@@ -7,9 +7,15 @@
 🇨🇳 详细使用说明与踩坑记录见 **[docs/使用说明.md](docs/使用说明.md)**。
 
 > [!IMPORTANT]
-> **登录界面也能降级验证**，不只是 Cloud Shell / 第三方授权页弹出来的二维码。
-> 在 `accounts.google.com` 输完密码后出现的扫码页（`/v3/signin/challenge/iap/qrcode`）同样点 ⚡ →「手动降级到短信页」即可。
+> **v2.21.0 新增 ipp 扫码页与上行短信支持**：
+> ① 正确识别 `/challenge/iap/qrcode` 与 `/challenge/ipp/qrcode`，不再把 ipp 扫码页误判成「短信填号页」；
+> ② ipp 页给出「🔗 在本机打开短信页（看要发什么）」按钮；
+> ③ 进入 `/devicephoneverification/*` 后直接取出发给 Google 的那条**上行短信**（短号 + 正文 + 一次性令牌）。
 > 详见 **[docs/使用说明.md · 第零节](docs/使用说明.md#零登录界面也能降级验证最重要)**。
+
+> [!NOTE]
+> **登录界面也能降级验证**，不只是 Cloud Shell / 第三方授权页弹出来的二维码。
+> 在 `accounts.google.com` 输完密码后出现的扫码页（`/v3/signin/challenge/iap/qrcode` 或 `/challenge/ipp/qrcode`）同样点 ⚡ →「手动降级到短信页」；若 Google 只给扫码，用面板里的「🔗 在本机打开短信页」。
 
 > 📖 第一次上手先看 **[附录 A：原作者使用教程](docs/使用说明.md#附录-a原作者使用教程havenicec-v110-原版)**。
 
@@ -71,12 +77,12 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-jsqr.ps1
 
 ## 使用
 
-1. 走到 Google 的二维码验证页（`/v3/signin/challenge/iap/qrcode`）—— **普通登录界面弹出的扫码页同样适用**，不用非得从 Cloud Shell 进
+1. 走到 Google 的二维码验证页（`/v3/signin/challenge/iap/qrcode` 或 `/v3/signin/challenge/ipp/qrcode`）—— **普通登录界面弹出的扫码页同样适用**，不用非得从 Cloud Shell 进
 2. 右下角会出现一个 **⚡ 圆点**，点开面板（默认收起，就是为了不遮住「下一步」）
 3. 点 **「⚡ 手动降级到短信页」**
-4. 成功后页面自动跳转到 `/challenge/iap?idv_xdevice=1`（短信方式选择页）
-5. 在短信页把接码号填进面板输入框，点 **「填入号码并点下一步」**
-6. 收到 6 位码后手动填入
+4. 如果能降级，页面会跳到 `/challenge/iap?idv_xdevice=1`（短信方式选择页）：把号码填进面板 → **「填入号码并点下一步」** → 收到 6 位码后手动填入
+5. 如果是 ipp 设备验证页、Google 只给「用绑定手机扫码」：点 **「🔗 在本机打开短信页（看要发什么）」**
+6. 进入 `devicephoneverification` 页后，面板会显示 **收件短号 + 短信正文 + 一次性令牌**；用那台绑定手机照抄发送即可（正文一字不能改）
 
 **注意**：同一张二维码只能用一次。连续点「降级」会把会话消耗掉，
 此时面板会提示「二维码会话已失效…按 F5 刷新」。
@@ -160,7 +166,8 @@ verification back to standard 6-digit SMS verification, by driving the
 `devicephoneverification` batchexecute RPC (`MypxBd` → `consent` → `YDtwf`) and
 checking for the `[3,null,4]` fallback marker.
 
-This fork (v2.20.0) makes everything **manual by default** (no auto-downgrade, no
+This fork (v2.21.0) makes everything **manual by default** (no auto-downgrade, no
 auto-submit), fixes the 18-digit phone-number concatenation bug caused by Google's
 controlled input, keeps the panel collapsed so it never covers Google's Next button,
+adds ipp QR-page detection and outbound-SMS extraction for `devicephoneverification`,
 and ships an optional local CDP debug bridge over `127.0.0.1`.

@@ -19,7 +19,7 @@ const STRIP_CH_UA = [
 
 const UA_TYPES = ["main_frame", "sub_frame", "xmlhttprequest", "other"];
 
-// 规则1：验证链路 → iPad Mini（选择页/验证码页也保持 iPad）
+// 规则1：accounts.google.com 全路径 → iPad Mini（选择页/验证码页也保持 iPad）
 // 规则2：/devicephoneverification/* → iPhone（后台模拟手机扫码，优先级更高）
 // 注意：绝不能把 UA 规则铺到 accounts.google.com 全站——登录/账号选择页用 iPad UA 会被 Google 判
 // 「此浏览器或应用可能不安全」( /v3/signin/rejected )，正常登录直接进不去。
@@ -87,7 +87,7 @@ function maybeInject(details) {
   chrome.scripting
     .executeScript({
       target: { tabId: details.tabId, frameIds: [0] },
-      files: ["content.js"],
+      files: ["jsqr.min.js", "content.js"],
     })
     .catch(() => {});
 }
@@ -99,7 +99,6 @@ if (chrome.webNavigation) {
 // ---------------------------------------------------------------- 工具
 const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
 
-// 本地调试接收端（可选）：不监听就一直静默失败，不影响功能。
 const DEBUG_SINK = "http://127.0.0.1:8799/";
 function dump(name, data) {
   try {
@@ -118,24 +117,9 @@ async function fetchText(url) {
 
 const unesc = (s) => s.replace(/\\u003d/g, "=").replace(/\\u0026/g, "&").replace(/&amp;/g, "&");
 
-// 从 begin 页 HTML 里切出 devicephoneverification/begin?... 这一段。
-// 刻意不使用含转义字符的正则：改用 indexOf + 逐个分隔符截断，避免反斜杠/引号在转义时被打坏。
 function pickBeginPath(html) {
-  const KEY = "devicephoneverification/begin?";
-  const i = html.indexOf(KEY);
-  if (i < 0) return "";
-  const QUOTE = String.fromCharCode(34);  // 双引号
-  const SQUOTE = String.fromCharCode(39); // 单引号
-  const BSLASH = String.fromCharCode(92); // 反斜杠
-  const LF = String.fromCharCode(10);
-  const TAB = String.fromCharCode(9);
-  const CR = String.fromCharCode(13);
-  let seg = html.slice(i);
-  for (const sep of [QUOTE, SQUOTE, BSLASH, "<", ">", " ", LF, TAB, CR]) {
-    const k = seg.indexOf(sep);
-    if (k >= 0) seg = seg.slice(0, k);
-  }
-  return unesc(seg).replace(/&quot;.*$/, "");
+  const m = html.match(/devicephoneverification\/begin\?[^"'\s<>\\]+/);
+  return m ? unesc(m[0]).replace(/&quot;.*$/, "") : "";
 }
 
 function pickTokens(html, srcUrl) {
@@ -191,18 +175,35 @@ function pickDataService(html) {
   }
 }
 
+// DPV 页面自己的会话令牌（与 ipp 挑战页的完全不同）
+function dpvMeta(html) {
+  const g = (re) => (html.match(re) || [])[1] || "";
+  return {
+    at: g(/"SNlM0e"\s*:\s*"([^"]+)"/),
+    sid: g(/"FdrFJe"\s*:\s*"([^"]+)"/),
+    dsh: g(/"Qzxixc"\s*:\s*"([^"]+)"/),
+    svc: pickDataService(html),
+  };
+}
+
 // ---------------------------------------------------------------- RPC
 const DEV_BASE =
   "https://accounts.google.com/devicephoneverification/_/DevicePhoneVerificationUi/data/batchexecute";
 
-async function callRpc(rpcid, payload, sourcePath, tokens) {
+// dpv：DPV（devicephoneverification）页面自己的 { at, sid }。
+// 关键：ipp 新版挑战页的 at 属于 AccountsSignInUi，跨服务打 DPV 接口一定 400，
+// 必须换成 consent 页自己下发的 SNlM0e + f.sid。
+async function callRpc(rpcid, payload, sourcePath, tokens, dpv) {
+  const at = (dpv && dpv.at) || tokens.at || "";
+  const sid = (dpv && dpv.sid) || "";
   const url =
     `${DEV_BASE}?rpcids=${rpcid}&source-path=${sourcePath}` +
-    `&hl=en&tl=${encodeURIComponent(tokens.tl || "")}&rt=c`;
+    `&hl=en&tl=${encodeURIComponent(tokens.tl || "")}&rt=c` +
+    (sid ? `&f.sid=${encodeURIComponent(sid)}` : "");
   const body = new URLSearchParams({
     "f.req": JSON.stringify([[[rpcid, JSON.stringify(payload), null, "generic"]]]),
   });
-  if (tokens.at) body.set("at", tokens.at);
+  if (at) body.set("at", at);
   const r = await fetch(url, {
     method: "POST",
     credentials: "include",
@@ -219,42 +220,86 @@ const MAGIC = /\[\s*3\s*,\s*null\s*,\s*4\s*\]/;
 
 async function rpcAttempt(tokens, tag, log) {
   const note = (s) => log.push(s);
+  const diag = [];
+  const mark = (k, v) => diag.push(`${k}=${v}`);
   note(`[${tag}] tl=${tokens.tl ? tokens.tl.slice(0, 12) + "…" : "缺"} dsh=${tokens.dsh || "缺"} at=${tokens.at ? "有" : "缺"}`);
 
-  const mp = await callRpc(
-    "MypxBd",
-    [tokens.tl, tokens.dsh, false, null, null, false, null, null, "browser"],
-    "%2Fdevicephoneverification%2Finitiate",
-    tokens
-  );
-  note(`[${tag}] MypxBd ${mp.status} ${oneLine(mp.text).slice(0, 100)}`);
-  dump(`${tag}-MypxBd`, JSON.stringify({ tokens: { ...tokens, at: tokens.at ? "yes" : "" }, status: mp.status, body: mp.text }, null, 2));
-
+  // ① 先抓 DPV 的 consent 页：它下发的 at/f.sid 才是短信服务认的令牌
+  //    ipp 新版挑战页给的 at 属于 AccountsSignInUi，直接拿来打 DPV 接口 → HTTP 400（2.20.1 的失败根因）
   const consentUrl =
     `https://accounts.google.com/devicephoneverification/consent?flow=browser` +
     `&plt=${encodeURIComponent(tokens.plt || tokens.tl)}` +
     `&dsh=${encodeURIComponent(tokens.dsh)}&hl=en&tl=${encodeURIComponent(tokens.tl)}`;
   const consent = await fetchText(consentUrl);
-  note(`[${tag}] consent ${consent.status} ${consent.text.length}B → ${consent.url.slice(0, 70)}`);
+  const meta = dpvMeta(consent.text);
+  note(`[${tag}] consent ${consent.status} ${consent.text.length}B at=${meta.at ? "有" : "缺"} sid=${meta.sid || "缺"}`);
+  mark("consent", consent.status + "/" + consent.text.length + "B");
+  mark("dpvAt", meta.at ? "有" : "缺");
+  if (meta.at && tokens.at && meta.at !== tokens.at) {
+    note(`[${tag}] ⚠ 挑战页 at 与短信页 at 不同 → 改用短信页自己的 at`);
+    mark("atMismatch", "yes");
+  }
   dump(`${tag}-consent`, consent.text);
+
+  // ② 用短信页自己的 at 打回落接口
+  const mp = await callRpc(
+    "MypxBd",
+    [tokens.tl, tokens.dsh, false, null, null, false, null, null, "browser"],
+    "%2Fdevicephoneverification%2Finitiate",
+    tokens,
+    meta
+  );
+  note(`[${tag}] MypxBd ${mp.status} ${oneLine(mp.text).slice(0, 100)}`);
+  mark("MypxBd", mp.status);
+  dump(`${tag}-MypxBd`, JSON.stringify({ tokens: { ...tokens, at: tokens.at ? "yes" : "" }, dpvAt: meta.at ? "yes" : "", status: mp.status, body: mp.text }, null, 2));
 
   const uuids = uuidFromHtml(consent.text);
   if (!uuids.length && consent.url) uuids.push(...uuidFromHtml(consent.url));
   if (!uuids.length) uuids.push(...uuidFromHtml(mp.text));
 
-  if (!uuids.length) {
-    const svc = pickDataService(consent.text);
-    note(`[${tag}] consent ds:0 service=${svc ? svc.id : "无"}`);
-    if (svc) {
-      const sr = await callRpc(svc.id, svc.request, "%2Fdevicephoneverification%2Fconsent", tokens);
-      note(`[${tag}] ${svc.id} ${sr.status} ${oneLine(sr.text).slice(0, 120)}`);
-      dump(`${tag}-${svc.id}`, sr.text);
-      uuids.push(...uuidFromHtml(sr.text));
-    }
+  let svcStatus = 0;
+  let svcText = "";
+  if (!uuids.length && meta.svc) {
+    note(`[${tag}] consent ds:0 service=${meta.svc.id}`);
+    const sr = await callRpc(meta.svc.id, meta.svc.request, "%2Fdevicephoneverification%2Fconsent", tokens, meta);
+    svcStatus = sr.status;
+    svcText = sr.text;
+    note(`[${tag}] ${meta.svc.id} ${sr.status} ${oneLine(sr.text).slice(0, 140)}`);
+    mark(meta.svc.id, sr.status);
+    dump(`${tag}-${meta.svc.id}`, sr.text);
+    uuids.push(...uuidFromHtml(sr.text));
   }
   note(`[${tag}] uuid=${uuids.length ? uuids[0] : "无"}`);
+
   if (!uuids.length) {
-    return { hit: false, status: consent.status, uuid: "", ydText: "", reason: "consent 页没有 UUID" };
+    // 服务端明确回话（200 且带 [13]）却给 null，说明这次挑战根本没开短信通道
+    const rejected = svcStatus === 200 && /\[13\]/.test(svcText);
+    const reason = rejected ? "qr-only" : "no-uuid";
+    note(rejected ? `[${tag}] 判定：短信服务受理但无会话 → 该挑战只允许扫码（qr-only）` : `[${tag}] 判定：拿不到会话 UUID`);
+
+    // ③ 关键补救：qr-only 时向 DPV 要「上行短信」模板 ——
+    //    Google 这一版不是「它发验证码给你」，而是「让你用那台手机发一条指定短信到短号」。
+    //    MTflnb 返回 [短号, 正文]，正文里带本次会话一次性令牌，手机按原文发出即完成验证。
+    let smsOut = null;
+    if (rejected) {
+      try {
+        const ridm = String(consent.url || "").match(/request_id=([0-9a-fA-F-]{20,40})/);
+        const rid = ridm ? ridm[1] : "";
+        const mt = await callRpc("MTflnb", [rid, "96831"], "%2Fdevicephoneverification%2Fconsent", tokens, meta);
+        note(`[${tag}] MTflnb ${mt.status} ${oneLine(mt.text).slice(0, 180)}`);
+        mark("MTflnb", mt.status);
+        dump(`${tag}-MTflnb`, mt.text);
+        const m = mt.text.match(/\[\\?"(\d{4,8})\\?",\\?"([^"\\]{16,300})\\?"\]/);
+        if (m) {
+          smsOut = { to: m[1], body: m[2] };
+          note(`[${tag}] 上行短信模板：发到 ${smsOut.to} → ${smsOut.body}`);
+          mark("smsOut", smsOut.to);
+        }
+      } catch (e) {
+        note(`[${tag}] MTflnb 失败 ${String(e).slice(0, 80)}`);
+      }
+    }
+    return { hit: false, status: consent.status, uuid: "", ydText: svcText || mp.text, reason, diag, smsOut };
   }
 
   const uuid = uuids[0];
@@ -262,10 +307,12 @@ async function rpcAttempt(tokens, tag, log) {
     "YDtwf",
     [null, uuid, tokens.dsh, 7, null, tokens.tl, false],
     "%2Fdevicephoneverification%2Fmodacintro",
-    tokens
+    tokens,
+    meta
   );
   note(`[${tag}] YDtwf ${yd.status} ${oneLine(yd.text).slice(0, 100)}`);
-  return { hit: MAGIC.test(yd.text), status: yd.status, uuid, ydText: yd.text, reason: "" };
+  mark("YDtwf", yd.status);
+  return { hit: MAGIC.test(yd.text), status: yd.status, uuid, ydText: yd.text, reason: "", diag };
 }
 
 async function tokensFromBegin(qrUrl, log, forceFresh) {
@@ -369,6 +416,7 @@ async function handleDowngrade(payload) {
       ydStatus: r.status,
       ydResp: oneLine(r.ydText).slice(0, 400),
       reason: r.reason,
+      diag: r.diag || [],
       elapsed: Date.now() - t0,
     });
     note(result.hit ? "✅ 命中 [3,null,4]" : "❌ 未命中 [3,null,4]");
@@ -396,17 +444,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   return false;
 });
-
-// ---------------------------------------------------------------- 自动流水线（默认关闭）
+// ---------------------------------------------------------------- 自动流水线（2.14）
 // 目标：不碰系统鼠标键盘，全部在浏览器内部用 DOM/脚本推进整条链路。
-// 默认 false —— 见 README「手动模式」一节。
-const cfg = {
-  account: "",         // 填你的 Google 账号前缀（@ 之前那一段）
-  pwd: "",             // 填你的 Google 密码
-  dial: "",            // 国际区号，例如 57 / 55 / 1
-  national: "",        // 本地号码（不含区号）
-  autoFill: false,     // true = 短信页自动填号并提交
-};
+// 起点由 SW 启动时自动拉起；每一步都只在 accounts.google.com 的预期路径上动作。
+const cfg = { account: "lopemanlazano", pwd: "do7eqc6av", dial: "57", national: "3186522457", autoFill: false };
 const flow = { enabled: false, allowCreate: false, busy: false, last: "", log: [] };
 function flowNote(s) {
   flow.log.push(new Date().toISOString().slice(11, 19) + " " + s);
@@ -434,9 +475,7 @@ function pageStep(c) {
       document.querySelectorAll("[data-identifier], li, div[role='link'], a[href*='signin']")
     );
     const hit = rows.find((e) =>
-      ((e.getAttribute("data-identifier") || "") + " " + (e.textContent || ""))
-        .toLowerCase()
-        .includes(String(c.account || "").toLowerCase())
+      ((e.getAttribute("data-identifier") || "") + " " + (e.textContent || "")).toLowerCase().includes(c.account)
     );
     if (hit) {
       hit.click();
@@ -494,7 +533,7 @@ function pageStep(c) {
   }
 
   if (/\/challenge\/(iap|ipp|uplevelingstep)/.test(url)) {
-    // 默认不自动填号、不自动提交 —— 全部交给面板按钮（用户要求手动）
+    // v2.19：默认不自动填号、不自动提交 —— 全部交给面板按钮（用户要求手动）
     if (!c.autoFill) {
       out.action = "sms-manual";
       return out;
@@ -538,7 +577,7 @@ function pageStep(c) {
 
 const START_URL =
   "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fconsole.cloud.google.com%2Fwelcome%2Fnew&hl=zh-CN";
-// 只用自己创建的后台标签，绝不碰用户正在用的标签页
+// v2.15: 只用自己创建的后台标签，绝不碰用户正在用的标签页（用户在使用电脑）
 async function pickTab() {
   if (flow.tabId) {
     try {
@@ -657,7 +696,7 @@ chrome.runtime.onInstalled.addListener(() => setTimeout(startFlow, 1200));
 chrome.runtime.onStartup.addListener(() => setTimeout(startFlow, 1200));
 setTimeout(startFlow, 1500);
 
-// SW 保活：MV3 的 service worker 空闲会被回收，桥和 autoflow 会一起断掉。
+// v2.18.1 SW 保活：MV3 的 service worker 空闲会被回收，桥和 autoflow 会一起断掉。
 // chrome.alarms 能唤醒被回收的 SW（setInterval 不能），每分钟至少醒一次把定时器重建。
 try {
   if (chrome.alarms) {
@@ -665,15 +704,19 @@ try {
     chrome.alarms.onAlarm.addListener((a) => {
       if (a.name !== "qrsms-keepalive") return;
       if (flow.enabled && !flowTimer) startFlow();
-      bridgeTick();
+      if (!bridgeTimer) bridgeLoop();
       checkVersion();
     });
   }
 } catch (e) {}
 
-// ================= 远程控制桥（CDP 通道，绕页面 CSP） =================
+
+
+
+
+
+// ================= v2.17 远程控制桥（CDP 通道，绕页面 CSP） =================
 // 主会话发 HTTP 命令 → SW 用 chrome.debugger 的 Runtime/Input 域执行 → 回传
-// 仅监听 127.0.0.1；不装本地接收端时所有 fetch 静默失败。
 const B = {
   sink: "http://127.0.0.1:8799",
   target: null,
